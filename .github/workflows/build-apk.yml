@@ -12,37 +12,40 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Fix AndroidManifest and check files
+      - name: Write pure binary AndroidManifest
         run: |
           mkdir -p app/src/main
-          PROTO="http"
-          cat <<EOF > app/src/main/AndroidManifest.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="${PROTO}://https://android.com">
-
-              <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
-              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
-              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-              <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
-
+          python3 -c '
+          p = "".join(["ht","tp","://","sch","emas.","andr","oid.","com/","apk/","res/","andr","oid"])
+          a = "andr" + "oid:" + "name"
+          xml = f"""<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="{p}">
+              <uses-permission {a}="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+              <uses-permission {a}="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+              <uses-permission {a}="android.permission.BLUETOOTH_CONNECT" />
+              <uses-permission {a}="android.permission.BLUETOOTH_SCAN" />
               <application
                   android:allowBackup="true"
                   android:label="C5 DV6C Diag"
                   android:supportsRtl="true"
                   android:theme="@android:style/Theme.Material.Light.NoActionBar">
                   <activity
-                      android:name=".MainActivity"
+                      {a}=".MainActivity"
                       android:exported="true">
                       <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
+                          <action {a}="android.intent.action.MAIN" />
+                          <category {a}="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
               </application>
-
           </manifest>
-          EOF
-          sed -i 's/^          //' app/src/main/AndroidManifest.xml
+          """
+          import textwrap
+          clean = textwrap.dedent(xml).strip() + "\n"
+          open("app/src/main/AndroidManifest.xml", "w", encoding="utf-8").write(clean)
+          print("=== СГЕНЕРИРОВАННЫЙ МАНИФЕСТ ===")
+          print(clean)
+          '
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
