@@ -4,6 +4,7 @@ import android.bluetooth.BluetoothDevice
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -13,6 +14,8 @@ import kotlinx.coroutines.launch
 class DiagViewModel : ViewModel() {
     private val elm = Elm327Manager()
     private var pollingJob: Job? = null
+    private var keepAliveJob: Job? = null
+    private var activeCustomEcu: C5Can2004Ecu? = null
 
     private val _status = MutableStateFlow("Не подключено (Citroën C5 X7 CAN2004)")
     val status: StateFlow<String> = _status
@@ -23,15 +26,38 @@ class DiagViewModel : ViewModel() {
     private val _dtcList = MutableStateFlow<List<String>>(emptyList())
     val dtcList: StateFlow<List<String>> = _dtcList
 
-    private val _selectedEcu = MutableStateFlow(C5Can2004Ecu.SID807_ENGINE)
+    private val _selectedEcu = MutableStateFlow(C5Can2004Ecu.CFC300P_GEARBOX)
     val selectedEcu: StateFlow<C5Can2004Ecu> = _selectedEcu
 
-    private val _udsTerminalLog = MutableStateFlow("Готов к диагностике блоков C5 X7 (CAN2004).\n")
+    private val _udsTerminalLog = MutableStateFlow(
+        "Готов к диагностике шины CAN IS (пины 6-14).\nВключите зажигание (не обязательно заводить ДВС).\n"
+    )
     val udsTerminalLog: StateFlow<String> = _udsTerminalLog
+
+    fun onTabSelected(tabIndex: Int) {
+        viewModelScope.launch {
+            if (!elm.isConnected) return@launch
+            if (tabIndex == 0) {
+                // Возвращаемся на вкладку "Датчики" -> гасим KWP/UDS сессию и запускаем OBD опрос ДВС
+                stopKeepAlive()
+                activeCustomEcu = null
+                _status.value = "Опрос датчиков ДВС (OBD-II)"
+                startLivePolling()
+            } else if (tabIndex == 2) {
+                // Перешли в "Блоки C5" -> останавливаем OBD опрос, чтобы он не сбивал заголовки 6A9/6AD!
+                stopPollingSafely()
+                _status.value = "Режим прямой диагностики блоков C5 X7 (CAN IS)"
+            }
+        }
+    }
 
     fun selectEcu(ecu: C5Can2004Ecu) {
         _selectedEcu.value = ecu
-        _udsTerminalLog.value += "\n--- Выбран блок: ${ecu.title} (${ecu.txHeader}->${ecu.rxHeader}) ---\n"
+        activeCustomEcu = null
+        _udsTerminalLog.value += "\n--- Выбран: ${ecu.title} [${ecu.txHeader}->${ecu.rxHeader}] ---\n"
+        if (!ecu.onPins6And14) {
+            _udsTerminalLog.value += "ВНИМАНИЕ: Этот блок сидит на пинах 3-8 (CAN DIAG)! Без переходника ответа не будет.\n"
+        }
     }
 
     fun connect(device: BluetoothDevice) {
@@ -39,7 +65,7 @@ class DiagViewModel : ViewModel() {
             _status.value = "Подключение к ${device.name ?: device.address}..."
             val res = elm.connectAndInit(device)
             if (res.isSuccess) {
-                _status.value = "C5 X7 CAN2004 подключен — опрос HDI_SID807"
+                _status.value = "Подключен (${res.getOrNull()}) — шина CAN IS 500 kbps"
                 startLivePolling()
             } else {
                 _status.value = "Ошибка подключения: ${res.exceptionOrNull()?.message}"
@@ -47,8 +73,33 @@ class DiagViewModel : ViewModel() {
         }
     }
 
+    private suspend fun stopPollingSafely() {
+        pollingJob?.cancelAndJoin()
+        pollingJob = null
+    }
+
+    private suspend fun stopKeepAlive() {
+        keepAliveJob?.cancelAndJoin()
+        keepAliveJob = null
+    }
+
+    private fun startKeepAlive(ecu: C5Can2004Ecu) {
+        keepAliveJob?.cancel()
+        keepAliveJob = viewModelScope.launch {
+            val testerPresent = if (ecu.protocol == DiagProtocol.KWP_CAN2004) "3E" else "3E00"
+            while (isActive && elm.isConnected && activeCustomEcu == ecu) {
+                delay(2000) // Поддерживаем сессию PSA каждые 2 сек, иначе блок закроет её через 3 сек!
+                try {
+                    elm.sendCommand(testerPresent, timeoutMs = 800)
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
+    }
+
     private fun startLivePolling() {
-        pollingJob?.cancel()
+        if (pollingJob?.isActive == true) return
         pollingJob = viewModelScope.launch {
             elm.setStandardObdMode()
             while (isActive && elm.isConnected) {
@@ -76,31 +127,106 @@ class DiagViewModel : ViewModel() {
                     _status.value = "Связь прервана: ${e.message}"
                     break
                 }
-                delay(250)
+                delay(200)
             }
         }
     }
 
     /**
-     * Чтение ошибок двигателя сразу двумя способами: OBD Mode 03 + заводской UDS 19 02 FF блока SID807
+     * Сканирование всех блоков шины CAN IS (пины 6-14) одной кнопкой
+     */
+    fun scanAllCanIsBlocks() {
+        viewModelScope.launch {
+            if (!elm.isConnected) {
+                _udsTerminalLog.value += "Сначала подключитесь к ELM327!\n"
+                return@launch
+            }
+            stopPollingSafely()
+            stopKeepAlive()
+            activeCustomEcu = null
+
+            _status.value = "Сканирование блоков C5 X7 на пинах 6-14..."
+            _udsTerminalLog.value += "\n=== СКАНИРОВАНИЕ ШИНЫ CAN IS (ПИНЫ 6-14) ===\n"
+            try {
+                val results = elm.scanAvailableCanIsEcus()
+                results.forEach { (ecu, info) ->
+                    _udsTerminalLog.value += "• ${ecu.title} [${ecu.txHeader}->${ecu.rxHeader}]:\n  $info\n"
+                }
+                _status.value = "Сканирование завершено"
+            } catch (e: Exception) {
+                _udsTerminalLog.value += "Ошибка сканирования: ${e.message}\n"
+            }
+        }
+    }
+
+    /**
+     * Отправка команды в выбранный ЭБУ с удержанием сессии (без сброса в 7DF!)
+     */
+    fun sendC5EcuQuery(hexCommand: String) {
+        viewModelScope.launch {
+            if (!elm.isConnected) {
+                _udsTerminalLog.value += "Ошибка: ELM327 не подключен.\n"
+                return@launch
+            }
+            stopPollingSafely()
+            val ecu = _selectedEcu.value
+
+            try {
+                // Если мы еще не переключились на этот ЭБУ — настраиваем заголовки и открываем сессию
+                if (activeCustomEcu != ecu) {
+                    stopKeepAlive()
+                    val sessionResp = elm.selectC5Ecu(ecu)
+                    activeCustomEcu = ecu
+                    _udsTerminalLog.value += "[Инициализация ${ecu.txHeader}->${ecu.rxHeader}]: $sessionResp\n"
+                    startKeepAlive(ecu)
+                }
+
+                val cleanCmd = hexCommand.trim().replace(" ", "").uppercase()
+                val raw = elm.sendCommand(cleanCmd)
+                _udsTerminalLog.value += "> $cleanCmd\n< $raw\n"
+            } catch (e: Exception) {
+                _udsTerminalLog.value += "Ошибка: ${e.message}\n"
+            }
+        }
+    }
+
+    /**
+     * Чтение ошибок сразу по всем основным блокам шины CAN IS (ДВС, Робот EGS6, ESP, Ручник, Stop&Start)
      */
     fun readDtcs() {
         viewModelScope.launch {
+            if (!elm.isConnected) return@launch
             val wasPolling = pollingJob?.isActive == true
-            pollingJob?.cancel()
+            stopPollingSafely()
+            stopKeepAlive()
+            activeCustomEcu = null
 
+            _status.value = "Чтение ошибок со всех блоков CAN IS..."
             val found = mutableListOf<String>()
+
             // 1. Стандартный OBD2
             elm.setStandardObdMode()
-            found.addAll(Dv6cParser.parseDtcCodes(elm.sendCommand("03")))
+            Dv6cParser.parseDtcCodes(elm.sendCommand("03")).forEach {
+                found.add("[OBD2] $it")
+            }
 
-            // 2. Заводской опрос SID807 (видит ошибки свечей накала, Eolys и Stop&Start, скрытые от OBD2!)
-            elm.selectC5Ecu(C5Can2004Ecu.SID807_ENGINE)
-            val udsDtcRaw = elm.sendCommand("1902FF")
-            found.addAll(parsePsaUdsDtc1902(udsDtcRaw))
+            // 2. Заводской опрос всех блоков на пинах 6-14
+            for (ecu in C5Can2004Ecu.entries.filter { it.onPins6And14 }) {
+                elm.selectC5Ecu(ecu)
+                if (ecu.protocol == DiagProtocol.UDS_CAN2004) {
+                    val raw = elm.sendCommand("1902FF")
+                    parsePsaUdsDtc1902(raw).forEach { found.add("[${ecu.title}] $it") }
+                } else {
+                    val raw17 = elm.sendCommand("17FF00")
+                    val kwpDtcs = parsePsaKwpDtc(raw17).ifEmpty {
+                        parsePsaKwpDtc(elm.sendCommand("1800FF00"))
+                    }
+                    kwpDtcs.forEach { found.add("[${ecu.title}] $it") }
+                }
+            }
 
-            elm.setStandardObdMode()
             _dtcList.value = found.distinct()
+            _status.value = "Найдено ошибок: ${_dtcList.value.size}"
 
             if (wasPolling) startLivePolling()
         }
@@ -108,70 +234,89 @@ class DiagViewModel : ViewModel() {
 
     fun clearDtcs() {
         viewModelScope.launch {
+            if (!elm.isConnected) return@launch
             val wasPolling = pollingJob?.isActive == true
-            pollingJob?.cancel()
+            stopPollingSafely()
+            stopKeepAlive()
+            activeCustomEcu = null
 
-            // Сброс и по OBD2 (04), и заводской командой очистки UDS (14 FF FF FF)
             elm.setStandardObdMode()
             elm.sendCommand("04")
-            elm.selectC5Ecu(C5Can2004Ecu.SID807_ENGINE)
-            elm.sendCommand("14FFFFFF")
-            elm.setStandardObdMode()
+
+            // Очистка ошибок в двигателе (UDS 14FFFFFF) и КПП EGS6 / ESP / FSE (KWP 14FF00)
+            for (ecu in C5Can2004Ecu.entries.filter { it.onPins6And14 }) {
+                elm.selectC5Ecu(ecu)
+                val clearCmd = if (ecu.protocol == DiagProtocol.UDS_CAN2004) "14FFFFFF" else "14FF00"
+                elm.sendCommand(clearCmd)
+            }
 
             _dtcList.value = emptyList()
-            if (wasPolling) startLivePolling()
-        }
-    }
-
-    fun sendC5EcuQuery(hexCommand: String) {
-        viewModelScope.launch {
-            val wasPolling = pollingJob?.isActive == true
-            pollingJob?.cancel()
-            val ecu = _selectedEcu.value
-            try {
-                val sessionResp = elm.selectC5Ecu(ecu)
-                val raw = elm.sendCommand(hexCommand.trim())
-                _udsTerminalLog.value += "[Сессия: $sessionResp] > $hexCommand\n< $raw\n"
-                elm.setStandardObdMode()
-            } catch (e: Exception) {
-                _udsTerminalLog.value += "Ошибка: ${e.message}\n"
-            }
-            if (wasPolling) startLivePolling()
-        }
-    }
-
-    // Парсер заводского ответа UDS 59 02 [Mask] [DTC_Hi] [DTC_Mid] [DTC_FaultType] [Status]
-    private fun parsePsaUdsDtc1902(raw: String): List<String> {
-        val clean = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
-        val idx = clean.indexOf("5902")
-        if (idx == -1 || clean.length < idx + 6) return emptyList()
-
-        // Пропускаем "5902" + 1 байт маски статуса (2 символа) = 6 символов
-        val data = clean.substring(idx + 6)
-        val result = mutableListOf<String>()
-
-        // Каждая ошибка в UDS 19 02 занимает 4 байта (8 HEX-символов): 2 байта код + 1 байт подтип + 1 байт статус
-        data.chunked(8).forEach { entry ->
-            if (entry.length == 8) {
-                val b1 = entry.substring(0, 2).toIntOrNull(16) ?: return@forEach
-                val prefix = when ((b1 shr 6) and 0x03) {
-                    0 -> "P"
-                    1 -> "C"
-                    2 -> "B"
-                    else -> "U"
-                }
-                val d2 = (b1 shr 4) and 0x03
-                val rest = (b1 and 0x0F).toString(16).uppercase() + entry.substring(2, 4)
-                val subType = entry.substring(4, 6)
-                result.add("$prefix$d2$rest-$subType")
-            }
-        }
-        return result
-    }
-
-    override fun onCleared() {
-        pollingJob?.cancel()
-        elm.disconnect()
-        super.onCleared()
-    }
+            _status.value = "Команда сброса DTC отправлена во все блоки CAN IS"
+if (wasPolling) startLivePolling()
+}
+}
+// Парсер UDS 59 02 [Mask] [DTC_Hi] [DTC_Mid] [FaultType] [Status]
+private fun parsePsaUdsDtc1902(raw: String): List {
+val clean = stripIsoTpNoise(raw)
+val idx = clean.indexOf("5902")
+if (idx == -1 || clean.length < idx + 6) return emptyList()
+val data = clean.substring(idx + 6)
+val result = mutableListOf()
+data.chunked(8).forEach { entry ->
+if (entry.length == 8) {
+val code = decodeTwoByteDtc(entry.substring(0, 4)) ?: return@forEach
+val subType = entry.substring(4, 6)
+if (code != "P0000") result.add("$code-$subType")
+}
+}
+return result
+}
+// Парсер KWP2000 PSA: ответ 57 [Count] [DTC_Hi] [DTC_Lo] [Status] или 58 [Count] ...
+private fun parsePsaKwpDtc(raw: String): List {
+val clean = stripIsoTpNoise(raw)
+val idx = when {
+clean.contains("57") -> clean.indexOf("57")
+clean.contains("58") -> clean.indexOf("58")
+else -> -1
+}
+if (idx == -1 || clean.length < idx + 4) return emptyList()
+val count = clean.substring(idx + 2, idx + 4).toIntOrNull(16) ?: return emptyList()
+if (count == 0) return emptyList()
+val data = clean.substring(idx + 4)
+val result = mutableListOf()
+// Каждая ошибка KWP2000 занимает 3 байта (6 HEX символов): 2 байта DTC + 1 байт статуса
+data.chunked(6).take(count).forEach { entry ->
+if (entry.length == 6) {
+val code = decodeTwoByteDtc(entry.substring(0, 4)) ?: return@forEach
+val status = entry.substring(4, 6)
+if (code != "P0000") result.add("$code (ст.$status)")
+}
+}
+return result
+}
+private fun decodeTwoByteDtc(fourHex: String): String? {
+if (fourHex.length != 4) return null
+val b1 = fourHex.substring(0, 2).toIntOrNull(16) ?: return null
+val prefix = when ((b1 shr 6) and 0x03) {
+0 -> "P"
+1 -> "C"
+2 -> "B"
+else -> "U"
+}
+val d2 = (b1 shr 4) and 0x03
+val rest = (b1 and 0x0F).toString(16).uppercase() + fourHex.substring(2, 4)
+return "$prefix$d2$rest"
+}
+// Удаляет префиксы номеров строк мультифрейма ELM327 ("0:", "1:", байт длины), если CAF/AL вернул их
+private fun stripIsoTpNoise(raw: String): String {
+val tokens = raw.uppercase().split(" ")
+.filter { !it.endsWith(":") && it != "NODATA" }
+return tokens.joinToString("").replace(Regex("[^0-9A-F]"), "")
+}
+override fun onCleared() {
+pollingJob?.cancel()
+keepAliveJob?.cancel()
+elm.disconnect()
+super.onCleared()
+}
 }
