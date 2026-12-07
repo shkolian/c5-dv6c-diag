@@ -15,9 +15,8 @@ class Elm327Manager {
     private var socket: BluetoothSocket? = null
     private var input: InputStream? = null
     private var output: OutputStream? = null
-    private val commandMutex = Mutex() // Защита от одновременной отправки команд
+    private val commandMutex = Mutex()
 
-    // Стандартный UUID последовательного порта (SPP) для всех Bluetooth ELM327
     private val sppUuid: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
 
     val isConnected: Boolean
@@ -33,14 +32,16 @@ class Elm327Manager {
             input = btSocket.inputStream
             output = btSocket.outputStream
 
-            // Инициализация ELM327 под шину CAN PSA (ISO 15765-4 CAN 11 bit ID, 500 kbaud)
-            sendRawCommand("AT Z")      // Полный сброс адаптера
-            sendRawCommand("AT E0")     // Отключить эхо
-            sendRawCommand("AT L0")     // Отключить переносы строк
-            sendRawCommand("AT S0")     // Отключить пробелы в ответах (упрощает парсинг HEX)
-            sendRawCommand("AT H0")     // Скрыть заголовки по умолчанию
-            sendRawCommand("AT SP 6")   // Протокол №6: CAN 11bit 500kb (штатный для DV6C)
-            sendRawCommand("AT AT 1")   // Адаптивный тайминг
+            // Инициализация под Citroen C5 X7 (CAN2004, шина CAN IS 500 kbps, 11-bit)
+            sendRawCommand("AT Z")
+            sendRawCommand("AT E0")
+            sendRawCommand("AT L0")
+            sendRawCommand("AT S0")
+            sendRawCommand("AT H0")
+            sendRawCommand("AT CAF1")   // Автоформатирование ISO-TP включено
+            sendRawCommand("AT SP 6")   // ISO 15765-4 CAN (11 bit ID, 500 kbaud)
+            sendRawCommand("AT ST 32")  // Таймаут ожидания ответа ~200 мс (оптимально для CAN2004)
+            sendRawCommand("AT AT 1")
 
             Result.success(Unit)
         } catch (e: Exception) {
@@ -49,9 +50,6 @@ class Elm327Manager {
         }
     }
 
-    /**
-     * Отправка любой команды в ELM327 и чтение ответа до символа готовности '>'
-     */
     suspend fun sendCommand(cmd: String): String = commandMutex.withLock {
         sendRawCommand(cmd)
     }
@@ -60,7 +58,6 @@ class Elm327Manager {
         val outStream = output ?: throw IllegalStateException("Адаптер не подключен")
         val inStream = input ?: throw IllegalStateException("Адаптер не подключен")
 
-        // Очищаем входной буфер перед запросом
         while (inStream.available() > 0) {
             inStream.read()
         }
@@ -87,24 +84,34 @@ class Elm327Manager {
     }
 
     /**
-     * Переключение в стандартный режим OBD-II (функциональная адресация 7DF)
+     * Возврат к стандартному OBD-II для быстрого чтения базовых датчиков ДВС
      */
     suspend fun setStandardObdMode() {
+        sendCommand("AT FCSM 0") // Возврат стандартного Flow Control
         sendCommand("AT SH 7DF")
-        sendCommand("AT CRA") // Сброс жесткого фильтра приема
+        sendCommand("AT CRA")
     }
 
     /**
-     * Переключение в заводской режим PSA UDS для ЭБУ двигателя SID807 (DV6C)
-     * Запрос на 6A8, ответ от ЭБУ двигателя на 688
+     * Переключение на любой заводской блок Citroen C5 X7 (CAN2004) с автовыбором сессии KWP / UDS
      */
-    suspend fun setPsaEcuUdsMode() {
-        sendCommand("AT SH 6A8")
-        sendCommand("AT CRA 688")
-        sendCommand("AT FCSH 6A8")
-        sendCommand("AT FCSD 300000") // Настройка Flow Control для длинных UDS-пакетов (ISO-TP)
+    suspend fun selectC5Ecu(ecu: C5Can2004Ecu): String {
+        sendCommand("AT SH ${ecu.txHeader}")
+        sendCommand("AT CRA ${ecu.rxHeader}")
+        // Настройка аппаратного Flow Control для приема многострочных ответов PSA (21xx / 22xxxx / 1902FF)
+        sendCommand("AT FCSH ${ecu.txHeader}")
+        sendCommand("AT FCSD 30000A") // BS=0, задержка STmin=10 мс (CAN2004 не любит 0 мс, может терять фреймы!)
         sendCommand("AT FCSM 1")
-        sendCommand("1003")           // Открытие расширенной диагностической сессии UDS
+
+        // Открываем сессию в зависимости от типа блока CAN2004
+        return if (ecu.protocol == DiagProtocol.KWP_CAN2004) {
+            val kwpResp = sendCommand("10C0")
+            // Если блок на переходном годе 2010 уже отвечает по UDS (вернул ошибку 7F 10), пробуем 10 03
+            if (kwpResp.contains("7F10")) sendCommand("1003") else kwpResp
+        } else {
+            val udsResp = sendCommand("1003")
+            if (udsResp.contains("7F10")) sendCommand("10C0") else udsResp
+        }
     }
 
     fun disconnect() {
