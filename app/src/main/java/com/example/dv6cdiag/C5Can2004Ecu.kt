@@ -1,8 +1,8 @@
 package com.example.dv6cdiag
 
 enum class DiagProtocol {
-    UDS_CAN2004, // Сессия 10 03, чтение 22 XX XX, ошибки 19 02 FF (SID807, CFC300P)
-    KWP_CAN2004  // Сессия 10 C0, чтение 21 XX, ошибки 17 FF 00 (BSI CAN2004, старые периферийные блоки)
+    UDS_CAN2004, // Сессия 10 03, чтение 22 XX XX, ошибки 19 02 FF
+    KWP_CAN2004  // Сессия 10 C0 (или 81), чтение 21 XX, ошибки 17 FF 00 / 18 00 FF 00
 }
 
 enum class C5Can2004Ecu(
@@ -10,30 +10,88 @@ enum class C5Can2004Ecu(
     val txHeader: String,
     val rxHeader: String,
     val protocol: DiagProtocol,
-    val quickCommands: List<Pair<String, String>> // Название кнопки -> HEX команда
+    val onPins6And14: Boolean = true,
+    val quickCommands: List<Pair<String, String>>
 ) {
     SID807_ENGINE(
-        title = "Двигатель DV6C (HDI_SID807)",
+        title = "Двигатель 1.6 e-HDi (SID807)",
         txHeader = "6A8",
         rxHeader = "688",
         protocol = DiagProtocol.UDS_CAN2004,
         quickCommands = listOf(
-            "Чтение VIN" to "22F190",
-            "Ошибки UDS (все статусы)" to "1902FF",
-            "Версия калибровки софта" to "22F181",
-            "Тест KWP зоны 80 (CAN2004)" to "2180"
+            "VIN (22F190)" to "22F190",
+            "Ошибки UDS (1902FF)" to "1902FF",
+            "Калибровка (22F181)" to "22F181",
+            "Паспорт PSA (22F080)" to "22F080"
         )
     ),
     CFC300P_GEARBOX(
-        title = "Робот 6-ст EGS6 (CFC300P)",
+        title = "Робот EGS6 (CFC300P)",
         txHeader = "6A9",
         rxHeader = "689",
         protocol = DiagProtocol.KWP_CAN2004,
         quickCommands = listOf(
-            "Ошибки КПП (KWP)" to "17FF00",
-            "Ошибки КПП (UDS)" to "1902FF",
-            "Идентификация ЭБУ (2180)" to "2180",
-            "Параметры сцепления/давления (21C0)" to "21C0"
+            "Паспорт КПП (2180)" to "2180",
+            "Ошибки KWP (17FF00)" to "17FF00",
+            "Ошибки KWP альт. (1800FF00)" to "1800FF00",
+            "Давление и сцепление (21C0)" to "21C0",
+            "Передачи / актуаторы (21C1)" to "21C1",
+            "Сброс ошибок КПП (14FF00)" to "14FF00"
+        )
+    ),
+    GEARBOX_SELECTOR(
+        title = "Селектор робота EGS6 (COMELEC)",
+        txHeader = "6AA",
+        rxHeader = "68A",
+        protocol = DiagProtocol.KWP_CAN2004,
+        quickCommands = listOf(
+            "Паспорт селектора (2180)" to "2180",
+            "Ошибки селектора (17FF00)" to "17FF00",
+            "Положение рычага (21C0)" to "21C0"
+        )
+    ),
+    ESP81_ABS(
+        title = "Тормоза ABS / ESP (ESP81)",
+        txHeader = "6AD",
+        rxHeader = "68D",
+        protocol = DiagProtocol.KWP_CAN2004,
+        quickCommands = listOf(
+            "Паспорт ESP (2180)" to "2180",
+            "Ошибки ESP KWP (17FF00)" to "17FF00",
+            "Ошибки ESP UDS (1902FF)" to "1902FF",
+            "Скорости колес (21C0)" to "21C0"
+        )
+    ),
+    FSE_HANDBRAKE(
+        title = "Электроручник (FSE)",
+        txHeader = "6B3",
+        rxHeader = "693",
+        protocol = DiagProtocol.KWP_CAN2004,
+        quickCommands = listOf(
+            "Паспорт ручника (2180)" to "2180",
+            "Ошибки ручника (17FF00)" to "17FF00",
+            "Статус тросов/наклона (21C0)" to "21C0"
+        )
+    ),
+    GEP_STEERING(
+        title = "Электрогидроусилитель руля (GEP)",
+        txHeader = "6B5",
+        rxHeader = "695",
+        protocol = DiagProtocol.KWP_CAN2004,
+        quickCommands = listOf(
+            "Паспорт ЭГУР (2180)" to "2180",
+            "Ошибки ЭГУР (17FF00)" to "17FF00"
+        )
+    ),
+    SUSPENSION_H3P(
+        title = "Гидроподвеска Hydractive 3+ (CSS)",
+        txHeader = "6B0",
+        rxHeader = "690",
+        protocol = DiagProtocol.KWP_CAN2004,
+        quickCommands = listOf(
+            "Паспорт подвески (2180)" to "2180",
+            "Ошибки подвески (17FF00)" to "17FF00",
+            "Датчики высоты (21C0)" to "21C0"
         )
     ),
     DMTC_EHDI(
@@ -42,40 +100,32 @@ enum class C5Can2004Ecu(
         rxHeader = "69C",
         protocol = DiagProtocol.KWP_CAN2004,
         quickCommands = listOf(
-            "Ошибки Stop&Start (KWP)" to "17FF00",
-            "Ошибки Stop&Start (UDS)" to "1902FF",
-            "Статус конденсатора (2180)" to "2180"
+            "Паспорт DMTC (2180)" to "2180",
+            "Ошибки Stop&Start (17FF00)" to "17FF00",
+            "Напряжение конденсатора (21C0)" to "21C0"
         )
     ),
-    FSE_HANDBRAKE(
-        title = "Электроручник C5 X7 (FSE)",
-        txHeader = "6B3",
-        rxHeader = "693",
-        protocol = DiagProtocol.KWP_CAN2004,
+    BECB_BATTERY(
+        title = "Блок заряда АКБ (BECB_GEN2)",
+        txHeader = "6C4",
+        rxHeader = "604",
+        protocol = DiagProtocol.UDS_CAN2004,
         quickCommands = listOf(
-            "Ошибки ручника (KWP)" to "17FF00",
-            "Паспорт блока (2180)" to "2180"
-        )
-    ),
-    ADDGO_EOLYS(
-        title = "Насос присадки Eolys (ADDGO3)",
-        txHeader = "775",
-        rxHeader = "675",
-        protocol = DiagProtocol.KWP_CAN2004,
-        quickCommands = listOf(
-            "Ошибки насоса Eolys" to "17FF00",
-            "Состояние присадки (2180)" to "2180"
+            "Ошибки UDS (1902FF)" to "1902FF",
+            "Ошибки KWP (17FF00)" to "17FF00",
+            "Паспорт KWP (2180)" to "2180"
         )
     ),
     BSI_CAN2004(
-        title = "Блок салона BSI (CAN2004)",
+        title = "BSI [НУЖЕН ПЕРЕХОДНИК 3-8]",
         txHeader = "752",
         rxHeader = "652",
         protocol = DiagProtocol.KWP_CAN2004,
+        onPins6And14 = false,
         quickCommands = listOf(
-            "Идентификация BSI (2180)" to "2180",
-            "Чтение VIN из BSI (2181)" to "2181",
-            "Ошибки BSI (KWP)" to "17FF00"
+            "Паспорт BSI (2180)" to "2180",
+            "VIN из BSI (2181)" to "2181",
+            "Ошибки BSI (17FF00)" to "17FF00"
         )
     )
 }
